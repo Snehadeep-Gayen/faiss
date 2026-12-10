@@ -55,6 +55,13 @@ struct IndexHNSW : Index {
 
     bool is_recompute = false;
 
+    // High-degree-preserving pruning (LEANN). Level-0 degree of every node in
+    // a reference build of the same data. When non-empty, nodes outside the
+    // top prune_hub_ratio by degree pick only 6-7 neighbors at insertion;
+    // hubs keep the full level-0 budget.
+    std::vector<int> prune_degree_reference;
+    float prune_hub_ratio = 0.02;
+
     // ---- Experimental top degree disk read feature ----
     std::string experimental_disk_storage_path = "";
     off_t experimental_disk_data_offset = -1;

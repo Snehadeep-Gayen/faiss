@@ -151,33 +151,27 @@ void hnsw_add_vertices(
                 std::swap(order[j], order[j + rng2.rand_int(i1 - j)]);
 
             bool interrupt = false;
-            bool degree_based_prune = false;
-            std::vector<int> degree_distribution;
-            int degree_threshold;
+            const std::vector<int>& degree_distribution =
+                    index_hnsw.prune_degree_reference;
+            bool degree_based_prune = pt_level == 0 && !degree_distribution.empty();
+            int degree_threshold = 0;
             if (degree_based_prune) {
-                // Read degree distribution file - contains one degree per line
-                // Line number corresponds to node ID (0-indexed)
-                // std::ifstream file(
-                //         "/opt/dlami/nvme/scaling_out/indices/rpj_wiki/facebook/contriever-msmarco/hnsw/degree_distribution.txt");
-                std::ifstream file(
-                        "/powerrag/scaling_out/embeddings/facebook/contriever-msmarco/rpj_wiki_1M/1-shards/indices/hnsw_IP_M32_efC256/degree_distribution.txt");
-                std::string line;
-
-                // Read all degrees into the vector
-                while (std::getline(file, line)) {
-                    degree_distribution.push_back(std::stoi(line));
-                }
-                // Create a copy of the degree distribution to find the
-                // threshold
+                FAISS_THROW_IF_NOT_FMT(
+                        degree_distribution.size() == ntotal,
+                        "prune_degree_reference has %zd entries, index has %zd",
+                        degree_distribution.size(),
+                        ntotal);
                 std::vector<int> sorted_degrees = degree_distribution;
                 std::sort(
                         sorted_degrees.begin(),
                         sorted_degrees.end(),
                         std::greater<int>());
 
-                // Find the degree threshold for top 10%
-                int threshold_index =
-                        std::max(0, int(sorted_degrees.size() * 0.02) - 1);
+                // Nodes at or above the top prune_hub_ratio degree are hubs
+                int threshold_index = std::max(
+                        0,
+                        int(sorted_degrees.size() * index_hnsw.prune_hub_ratio) -
+                                1);
                 degree_threshold = sorted_degrees[threshold_index];
                 fprintf(stderr, "Degree threshold: %d\n", degree_threshold);
             }
@@ -206,30 +200,13 @@ void hnsw_add_vertices(
 #pragma omp for schedule(static)
                 for (int i = i0; i < i1; i++) {
                     storage_idx_t pt_id = order[i];
-                    bool prune = false;
-                    if (pt_level == 0 && prune) {
-                        if (!degree_based_prune) {
-                            // printf("i: %d, order[i]: %d\n", i, order[i]);
-                            float r = rng2.rand_float(); // Assuming rng is
-                                                         // accessible here
-                            if (r < 0.95) {              // 90% probability
-                                hnsw.ems[pt_id] = std::max(
-                                        4,
-                                        1); // Reduce to M/8 but at least 1
-                            }
+                    if (degree_based_prune) {
+                        // 6 or 7 by node id parity: rng2 is shared across
+                        // the OpenMP threads, so drawing from it here races
+                        if (degree_distribution[pt_id] < degree_threshold) {
+                            hnsw.ems[pt_id] = 6 + (pt_id & 1);
                         } else {
-                            // get pid degree first and combine with the
-                            // threshold
-                            // TODO: can design a better heruistic here instead
-                            // of simply cut the top 10% let me think about it
-                            int pid_degree = degree_distribution[pt_id];
-                            if (pid_degree < degree_threshold) {
-                                // random 6 or 7
-                                int random_num = rng2.rand_int(2);
-                                hnsw.ems[pt_id] = std::max(6 + random_num, 1);
-                            } else {
-                                hnsw.ems[pt_id] = M;
-                            }
+                            hnsw.ems[pt_id] = M;
                         }
                     }
                     dis->set_query(x + (pt_id - n0) * d);
@@ -352,7 +329,7 @@ void hnsw_search(
             zmq_port = hnsw_params->zmq_port;
         }
     }
-    size_t n1 = 0, n2 = 0, ndis = 0, nhops = 0;
+    size_t n1 = 0, n2 = 0, ndis = 0, nhops = 0, n_pq_calcs = 0;
 
     std::unordered_map<idx_t, size_t> node_visit_counts;
 
@@ -386,7 +363,7 @@ void hnsw_search(
                 dis.reset(storage_distance_computer(index->storage));
             }
 
-#pragma omp for reduction(+ : n1, n2, ndis, nhops, total_fetches_accum) \
+#pragma omp for reduction(+ : n1, n2, ndis, nhops, n_pq_calcs, total_fetches_accum) \
         schedule(guided)
             for (idx_t i = i0; i < i1; i++) {
                 res.begin(i);
@@ -397,6 +374,7 @@ void hnsw_search(
                 n2 += stats.n2;
                 ndis += stats.ndis;
                 nhops += stats.nhops;
+                n_pq_calcs += stats.n_pq_calcs;
 
                 // ---- Addition: Accumulate fetch count ----
                 total_fetches_accum += dis->get_fetch_count();
@@ -418,8 +396,9 @@ void hnsw_search(
         InterruptCallback::check();
     }
 
-    HNSWStats hnsw_stats{n1, n2, ndis, nhops};
-    hnsw_stats.combine(hnsw_stats);
+    HNSWStats search_stats{n1, n2, ndis, nhops};
+    search_stats.n_pq_calcs = n_pq_calcs;
+    hnsw_stats.combine(search_stats);
 }
 
 } // anonymous namespace

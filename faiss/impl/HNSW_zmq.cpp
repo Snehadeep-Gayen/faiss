@@ -92,6 +92,59 @@ void* acquire_shared_zmq_context() {
     }
     return ctx;
 }
+
+// One REQ socket per thread, reused across requests. A socket per request leaves
+// each closed TCP connection in TIME_WAIT, and at search rates that exhausts the
+// machine's ephemeral ports.
+thread_local void* tl_zmq_socket = nullptr;
+thread_local int tl_zmq_port = -1;
+
+// A REQ socket is stuck mid-cycle after a failed send or receive, so drop it
+void reset_thread_socket() {
+    if (tl_zmq_socket) {
+        zmq_close(tl_zmq_socket);
+    }
+    tl_zmq_socket = nullptr;
+    tl_zmq_port = -1;
+}
+
+void* acquire_thread_socket(int zmq_port) {
+    if (tl_zmq_socket && tl_zmq_port == zmq_port) {
+        return tl_zmq_socket;
+    }
+    reset_thread_socket();
+
+    void* context = acquire_shared_zmq_context();
+    if (!context) {
+        int err = zmq_errno();
+        std::cerr << "[ZMQ] zmq_ctx_new failed: " << err << " ("
+                  << zmq_strerror(err) << ")" << std::endl;
+        return nullptr;
+    }
+    void* socket = zmq_socket(context, ZMQ_REQ);
+    if (!socket) {
+        int err = zmq_errno();
+        std::cerr << "[ZMQ] zmq_socket failed: " << err << " ("
+                  << zmq_strerror(err) << ")" << std::endl;
+        return nullptr;
+    }
+    int timeout = 30000;
+    int linger = 0;
+    zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
+    zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
+    zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
+    std::string endpoint = "tcp://127.0.0.1:" + std::to_string(zmq_port);
+    if (zmq_connect(socket, endpoint.c_str()) != 0) {
+        int err = zmq_errno();
+        std::cerr << "[ZMQ] zmq_connect(" << endpoint << ") failed: " << err
+                  << " (" << zmq_strerror(err) << ")" << std::endl;
+        zmq_close(socket);
+        return nullptr;
+    }
+    tl_zmq_socket = socket;
+    tl_zmq_port = zmq_port;
+    return socket;
+}
 } // namespace
 
 void setup_experimental_top_degree_disk_read(
@@ -317,35 +370,8 @@ bool fetch_embeddings_zmq(
     }
     std::string req_str = buffer.str();
 
-    void* context = acquire_shared_zmq_context();
-    if (!context) {
-        std::cerr << "[ZMQ] fetch_embeddings ctx_new failed: " << zmq_errno() << " ("
-                  << zmq_strerror(zmq_errno()) << ")" << std::endl;
-        return false;
-    }
-    void* socket = zmq_socket(context, ZMQ_REQ);
+    void* socket = acquire_thread_socket(zmq_port);
     if (!socket) {
-        // fprintf(stderr,
-        //         "[fetch_zmq] zmq_socket failed: %s\n",
-        //         zmq_strerror(zmq_errno()));
-        int err = zmq_errno();
-        std::cerr << "[ZMQ] fetch_embeddings socket failed: " << err << " ("
-                  << zmq_strerror(err) << ")" << std::endl;
-        return false;
-    }
-    int timeout = 30000;
-    zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
-    zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
-    std::string endpoint = "tcp://127.0.0.1:" + std::to_string(zmq_port);
-    if (zmq_connect(socket, endpoint.c_str()) != 0) {
-        // fprintf(stderr,
-        //         "[fetch_zmq] zmq_connect failed: %s\n",
-        //         zmq_strerror(zmq_errno()));
-        int err = zmq_errno();
-        std::cerr << "[ZMQ] fetch_embeddings connect(" << endpoint
-                  << ") failed: " << err << " (" << zmq_strerror(err)
-                  << ")" << std::endl;
-        zmq_close(socket);
         return false;
     }
 
@@ -353,10 +379,7 @@ bool fetch_embeddings_zmq(
         int err = zmq_errno();
         std::cerr << "[ZMQ] fetch_embeddings send failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
-        // fprintf(stderr,
-        //         "[fetch_zmq] zmq_msg_recv failed: %s\n",
-        //         zmq_strerror(zmq_errno()));
-        zmq_close(socket);
+        reset_thread_socket();
         return false;
     }
 
@@ -366,11 +389,8 @@ bool fetch_embeddings_zmq(
         int err = zmq_errno();
         std::cerr << "[ZMQ] fetch_embeddings recv failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
-        // fprintf(stderr,
-        //         "[fetch_zmq] zmq_msg_recv failed: %s\n",
-        //         zmq_strerror(zmq_errno()));
         zmq_msg_close(&response);
-        zmq_close(socket);
+        reset_thread_socket();
         return false;
     }
 
@@ -411,7 +431,6 @@ bool fetch_embeddings_zmq(
         // std::cerr << "Server response has invalid dimensions size: "
         //           << resp_msgpack.dimensions.size() << std::endl;
         zmq_msg_close(&response);
-        zmq_close(socket);
         return false;
     }
     int batch_size = resp_msgpack.dimensions[0];
@@ -421,7 +440,6 @@ bool fetch_embeddings_zmq(
     if (batch_size == 0) {
         out_embeddings.clear();
         zmq_msg_close(&response);
-        zmq_close(socket);
         return true; // Successful communication, no data returned
     }
 
@@ -433,7 +451,6 @@ bool fetch_embeddings_zmq(
         //           << expected_floats << " (" << batch_size << "x"
         //           << embedding_dim << ")" << std::endl;
         zmq_msg_close(&response);
-        zmq_close(socket);
         return false;
     }
 
@@ -449,6 +466,7 @@ bool fetch_embeddings_zmq(
         //         "!!! [fetch_zmq] ERROR: Final check confirms NaN values in
         //         parsed embeddings_data! First requested ID: %u !!!\n",
         //         node_ids.empty() ? 0 : node_ids[0]);
+        zmq_msg_close(&response);
         return false; // Decide whether to fail here
     } else {
         // printf("[fetch_zmq] Final check confirms embeddings data appears
@@ -465,7 +483,6 @@ bool fetch_embeddings_zmq(
     }
 
     zmq_msg_close(&response);
-    zmq_close(socket);
 
     return true;
 }
@@ -535,30 +552,8 @@ bool fetch_distances_zmq(
     }
     std::string req_str = buffer.str();
 
-    void* context = acquire_shared_zmq_context();
-    if (!context) {
-        int err = zmq_errno();
-        std::cerr << "[ZMQ] zmq_ctx_new failed: " << err << " ("
-                  << zmq_strerror(err) << ")" << std::endl;
-        return false;
-    }
-    void* socket = zmq_socket(context, ZMQ_REQ);
+    void* socket = acquire_thread_socket(zmq_port);
     if (!socket) {
-        int err = zmq_errno();
-        std::cerr << "[ZMQ] zmq_socket failed: " << err << " ("
-                  << zmq_strerror(err) << ")" << std::endl;
-        return false;
-    }
-    int timeout = 30000;
-    zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
-    zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
-    std::string endpoint = "tcp://127.0.0.1:" + std::to_string(zmq_port);
-    if (zmq_connect(socket, endpoint.c_str()) != 0) {
-        int err = zmq_errno();
-        std::cerr << "[ZMQ] zmq_connect(" << endpoint
-                  << ") failed: " << err << " (" << zmq_strerror(err)
-                  << ")" << std::endl;
-        zmq_close(socket);
         return false;
     }
 
@@ -566,7 +561,7 @@ bool fetch_distances_zmq(
         int err = zmq_errno();
         std::cerr << "[ZMQ] zmq_send failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
-        zmq_close(socket);
+        reset_thread_socket();
         return false;
     }
 
@@ -577,7 +572,7 @@ bool fetch_distances_zmq(
         std::cerr << "[ZMQ] zmq_msg_recv failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
         zmq_msg_close(&response);
-        zmq_close(socket);
+        reset_thread_socket();
         return false;
     }
 
@@ -593,7 +588,6 @@ bool fetch_distances_zmq(
         std::cerr << "MessagePack unpack failed for distance response: "
                   << e.what() << std::endl;
         zmq_msg_close(&response);
-        zmq_close(socket);
         return false;
     }
 
@@ -602,7 +596,6 @@ bool fetch_distances_zmq(
                   << resp_msgpack.distances.size() << " expected "
                   << node_ids.size() << std::endl;
         zmq_msg_close(&response);
-        zmq_close(socket);
         return false;
     }
 
@@ -610,7 +603,6 @@ bool fetch_distances_zmq(
     out_distances = resp_msgpack.distances;
 
     zmq_msg_close(&response);
-    zmq_close(socket);
 
     return true;
 }
